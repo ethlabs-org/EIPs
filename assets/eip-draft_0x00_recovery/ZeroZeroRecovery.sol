@@ -7,6 +7,7 @@ contract ZeroZeroRecovery {
     bytes20 internal constant MESSAGE_DOMAIN = "ETH_0X00_RECOVERY_V1";
     bytes internal constant BLS_DST_PRIME = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_\x2b";
     uint256 internal constant WEI_PER_GWEI = 1_000_000_000;
+    uint256 public constant COMMIT_DELAY = 30 days;
 
     // BLS12-381 base field modulus p (48 bytes, left-padded to 64 bytes for precompiles)
     bytes internal constant FIELD_MODULUS =
@@ -20,6 +21,13 @@ contract ZeroZeroRecovery {
         hex"00000000000000000000000000000000114d1d6855d545a8aa7d76c8cf2e21f267816aef1db507c96655b9d5caac42364e6f38ba0ecb751bad54dcd6b939c2ca";
 
     mapping(uint64 => bool) public claimed;
+    mapping(bytes32 => uint256) public committedAt;
+    mapping(bytes32 => address) public payout; // keyed by withdrawal credentials
+
+    // commitment = keccak256(abi.encode(pubkey, signature, recipient))
+    function commit(bytes32 commitment) external {
+        if (committedAt[commitment] == 0) committedAt[commitment] = block.timestamp;
+    }
 
     function claim(
         uint64 validatorIndex,
@@ -36,9 +44,16 @@ contract ZeroZeroRecovery {
         bytes32 withdrawalCredentials = _pubkeyToCredentials(pubkey);
         _verifyMerkleProof(validatorIndex, withdrawalCredentials, balanceGwei, proof);
 
-        bytes32 message = keccak256(abi.encodePacked(MESSAGE_DOMAIN, block.chainid, address(this), recipient));
-        bytes memory hm = _hashToG2(message);
-        require(_verifyPairing(pubkey, hm, signature), "invalid signature");
+        // Only the first claim for a withdrawal key needs a commitment and a signature
+        if (payout[withdrawalCredentials] == address(0)) {
+            uint256 t = committedAt[keccak256(abi.encode(pubkey, signature, recipient))];
+            require(t != 0 && block.timestamp >= t + COMMIT_DELAY, "no old commitment");
+            bytes32 message = keccak256(abi.encodePacked(MESSAGE_DOMAIN, block.chainid, address(this), recipient));
+            bytes memory hm = _hashToG2(message);
+            require(_verifyPairing(pubkey, hm, signature), "invalid signature");
+            payout[withdrawalCredentials] = recipient;
+        }
+        require(payout[withdrawalCredentials] == recipient, "payout address is fixed");
 
         claimed[validatorIndex] = true;
 

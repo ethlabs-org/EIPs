@@ -13,13 +13,13 @@ requires: 2537, 4895, 8530
 
 ## Abstract
 
-This EIP enables recovery of balances belonging to validators that still hold `0x00` Boneh-Lynn-Shacham (BLS) withdrawal credentials after the Izar upgrade ([EIP-8530](./eip-8530.md)). Once all `0x00` validators exited at Izar have passed their withdrawable epoch and their balances are completely frozen, the unaggregated list of `(validator_index, withdrawal_credentials, balance)` entries is committed to a Merkle root. At a subsequent hard fork, the consensus layer (CL) assigns a reserved execution-layer (EL) system address as the `execution_address` of those locked `0x00` validators so standard [EIP-4895](./eip-4895.md) withdrawals sweep their funds into the contract, and the EL deploys the recovery contract with the Merkle root and an empty claimed map. Owners can recover funds indefinitely by submitting a Merkle inclusion proof, the uncompressed BLS public key preimage of their `0x00` withdrawal credentials, and a BLS signature over their chosen recipient address verified via [EIP-2537](./eip-2537.md) precompiles.
+This EIP enables recovery of balances belonging to validators that still hold `0x00` Boneh-Lynn-Shacham (BLS) withdrawal credentials after the Izar upgrade ([EIP-8530](./eip-8530.md)). Once all `0x00` validators exited at Izar have passed their withdrawable epoch and their balances are completely frozen, the unaggregated list of `(validator_index, withdrawal_credentials, balance)` entries is committed to a Merkle root. At a subsequent hard fork, the consensus layer (CL) assigns a reserved execution-layer (EL) system address as the `execution_address` of those locked `0x00` validators so standard [EIP-4895](./eip-4895.md) withdrawals sweep their funds into the contract, and the EL deploys the recovery contract with the Merkle root and empty storage. Owners first commit to a hash of the uncompressed BLS public key preimage of their `0x00` withdrawal credentials, a BLS signature over their chosen recipient address, and that address. From 30 days later, they can recover funds indefinitely by submitting these values and a Merkle inclusion proof, with the signature verified via [EIP-2537](./eip-2537.md) precompiles.
 
 ## Motivation
 
 At the Izar fork ([EIP-8530](./eip-8530.md)), Ethereum replaces BLS consensus signatures with XMSS, disables `BLSToExecutionChange`, and exits all unregistered validators, including every validator with `0x00` withdrawal credentials (`0x00 || sha256(withdrawal_bls_pubkey)[1:]`). Because `0x00` validators have no execution withdrawal address and can no longer rotate to `0x01`, their funds remain locked on the consensus layer.
 
-Keeping BLS withdrawal-change machinery on the consensus layer would force consensus clients to maintain BLS verification, gossip topics, operation pools, and legacy credential branches indefinitely. Moving recovery to a self-contained execution-layer contract that stores only a single Merkle root and a claimed map eliminates all BLS recovery complexity from the consensus layer while allowing legitimate owners to recover their funds indefinitely without irregular EL balance modifications.
+Keeping BLS withdrawal-change machinery on the consensus layer would force consensus clients to maintain BLS verification, gossip topics, operation pools, and legacy credential branches indefinitely. Moving recovery to a self-contained execution-layer contract that stores only a single Merkle root, commitments, payout addresses, and a claimed map eliminates all BLS recovery complexity from the consensus layer while allowing legitimate owners to recover their funds indefinitely without irregular EL balance modifications.
 
 ## Specification
 
@@ -33,6 +33,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 | `MERKLE_ROOT` | Network-specific (`bytes32`) | Root of the frozen `0x00` validator Merkle tree |
 | `RECOVERY_MESSAGE_DOMAIN` | `"ETH_0X00_RECOVERY_V1"` (20 bytes) | Domain prefix for claim signing messages |
 | `BLS_DST` | `"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_"` (43 bytes) | RFC 9380 domain separation tag for BLS `hash_to_curve` |
+| `COMMIT_DELAY` | `2_592_000` (30 days) | Minimum age in seconds of the commitment for a first claim |
 | `WEI_PER_GWEI` | `1_000_000_000` | Conversion factor from Gwei to wei |
 | `SHA256_PRECOMPILE` | `0x02` | SHA-256 precompile address |
 | `MODEXP_PRECOMPILE` | `0x05` | Modular exponentiation precompile address |
@@ -116,14 +117,18 @@ The recovery contract has no sunset or expiry and remains open indefinitely.
 
 #### Storage
 
-The contract maintains a single public mapping tracking claimed validators, initially empty:
+The contract maintains three public mappings, initially empty:
 
 - `claimed[validator_index] -> bool` (initially `false` for all `validator_index`).
+- `committedAt[commitment] -> uint256`, the timestamp of the block in which `commitment` was first made (initially `0`).
+- `payout[withdrawal_credentials] -> address`, the recipient fixed by the first claim for these credentials (initially `address(0)`).
 
 #### Interface
 
 ```solidity
 interface IZeroZeroRecovery {
+    function commit(bytes32 commitment) external;
+
     function claim(
         uint64 validatorIndex,
         uint64 balanceGwei,
@@ -134,12 +139,22 @@ interface IZeroZeroRecovery {
     ) external;
 
     function claimed(uint64 validatorIndex) external view returns (bool);
+
+    function committedAt(bytes32 commitment) external view returns (uint256);
+
+    function payout(bytes32 withdrawalCredentials) external view returns (address);
 }
 ```
 
 #### `claimed` Semantics
 
 `claimed(validatorIndex)` returns `true` if `validatorIndex` has already been claimed and `false` otherwise.
+
+#### `commit` Semantics
+
+Claimants compute `commitment = keccak256(abi.encode(pubkey, signature, recipient))` off-chain, with the arguments of their later `claim`.
+
+A call to `commit(commitment)` MUST revert if `msg.value != 0`. If `committedAt[commitment] == 0`, it MUST set `committedAt[commitment] = block.timestamp`. Otherwise it MUST succeed without changing state. Commitments do not expire.
 
 #### `claim` Semantics
 
@@ -152,7 +167,7 @@ A call to `claim(validatorIndex, balanceGwei, recipient, pubkey, signature, proo
    - `claimed[validatorIndex] == false`
    - `pubkey` (encoded as an uncompressed [EIP-2537](./eip-2537.md) G1 point `x || y`, where `pubkey[0..1]` is 64-byte big-endian `x` and `pubkey[2..3]` is 64-byte big-endian `y`) is not the G1 point at infinity (`(pubkey[0] | pubkey[1] | pubkey[2] | pubkey[3]) != 0`)
 3. **Derive `withdrawal_credentials` from `pubkey`**:
-   - Construct the 48-byte canonical compressed BLS12-381 G1 public key from `(x, y)` (whose canonical `Fp` bounds `< BLS12_FIELD_MODULUS` and leading 16 zero bytes are enforced by `BLS12_PAIRING_CHECK` below):
+   - Construct the 48-byte canonical compressed BLS12-381 G1 public key from `(x, y)` (whose canonical `Fp` bounds `< BLS12_FIELD_MODULUS` and leading 16 zero bytes are enforced on a first claim by `BLS12_PAIRING_CHECK` below):
      - Take the 48-byte big-endian encoding of `x` (`uint128(pubkey[0]) || pubkey[1]`).
      - Set bit 7 (`0x80`) of the leading byte (`c_flag = 1`, compressed format) and leave bit 6 (`0x40`) as `0` (`b_flag = 0`, not point at infinity).
      - If `y > BLS12_HALF_FIELD_MODULUS`, set bit 5 (`0x20`) of the leading byte (`a_flag = 1`, lexicographically larger `y`).
@@ -163,7 +178,10 @@ A call to `claim(validatorIndex, balanceGwei, recipient, pubkey, signature, proo
    - For each `sibling` in `proof`:
      - If `node <= sibling`, set `node = keccak256(0x01 || node || sibling)`; otherwise set `node = keccak256(0x01 || sibling || node)`.
    - Require `node == MERKLE_ROOT`.
-5. **Verify BLS12-381 signature**:
+5. **Check payout address and commitment**:
+   - If `payout[withdrawal_credentials] != address(0)`, require `payout[withdrawal_credentials] == recipient` and continue with step 7.
+   - Otherwise, let `t = committedAt[keccak256(abi.encode(pubkey, signature, recipient))]` and require `t != 0` and `block.timestamp >= t + COMMIT_DELAY`.
+6. **Verify BLS12-381 signature**:
    - Compute the 32-byte domain-separated signing message:
      ```
      message = keccak256(
@@ -180,7 +198,8 @@ A call to `claim(validatorIndex, balanceGwei, recipient, pubkey, signature, proo
      - Compute `H_m = BLS12_G2ADD(Q0, Q1)` via precompile `0x0d`.
    - Call `BLS12_PAIRING_CHECK` (`0x0f`) with the 768-byte input representing the two pairs `(pubkey, H_m)` and `(-G1, signature)`, where `signature` is encoded as an uncompressed [EIP-2537](./eip-2537.md) G2 point (`signature[0..7]`) and `-G1` is encoded as `0x00*16 || NEG_G1_X || 0x00*16 || NEG_G1_Y`.
    - Require the precompile call to succeed and return the 32-byte word equal to `1`. This verifies the pairing equation `e(pubkey, H_m) == e(G1, signature)`, canonical `Fp` coordinate bounds `< p`, and that `pubkey` and `signature` lie on the BLS12-381 curve in their respective prime-order subgroups `G1` and `G2`.
-6. **Record claim and transfer ETH**:
+   - Set `payout[withdrawal_credentials] = recipient`.
+7. **Record claim and transfer ETH**:
    - Set `claimed[validatorIndex] = true` before transferring ETH.
    - Compute `amountWei = uint256(balanceGwei) * WEI_PER_GWEI`.
    - Transfer `amountWei` to `recipient` via `CALL` with empty calldata (`recipient.call{value: amountWei}("")`).
@@ -206,7 +225,15 @@ Omitting `validator_index` from the signed message simplifies multi-validator re
 
 Assigning `execution_address = RECOVERY_CONTRACT_ADDRESS` to locked `0x00` validators in the post-Izar fork upgrade function reuses the existing [EIP-4895](./eip-4895.md) withdrawal sweep without modifying Izar ([EIP-8530](./eip-8530.md)), adding special-case logic to `get_expected_withdrawals`, or introducing an irregular EL balance mint.
 
-Claims are enabled immediately upon fork activation without an artificial timestamp lock. For the first few hours after activation while the EIP-4895 sweep drains the `0x00` validators into `RECOVERY_CONTRACT_ADDRESS`, if total claims temporarily exceed the contract's current ETH balance, the ETH transfer fails and reverts cleanly without marking the validator claimed, allowing the user to retry once additional sweeps land.
+Commitments are accepted immediately upon fork activation, and the first claims become possible `COMMIT_DELAY` later, when the EIP-4895 sweep has drained the `0x00` validators into `RECOVERY_CONTRACT_ADDRESS`.
+
+### Commitment Delay
+
+`COMMIT_DELAY` is the time a claimant has to get a first claim included before a commitment made in response to it can be used. An even chain split takes about 21 days to finalize under the inactivity leak, so 30 days leaves a margin. Committing to the signature as well as the public key means that knowing an exposed public key is not enough to prepare a commitment.
+
+### Fixed Payout Address
+
+The first claim for a `0x00` withdrawal key reveals its public key, which other unclaimed validators can share. Fixing the recipient at that claim protects the remaining validators without a deadline for claiming them, and lets later claims skip the commitment and signature checks.
 
 ### Uncompressed Points and Standard BLS Verification
 
@@ -214,7 +241,7 @@ Accepting fixed-size uncompressed G1 (`uint256[4]`) and G2 (`uint256[8]`) points
 
 ### Indefinite Recovery Window
 
-Leaving the contract open indefinitely ensures that slow or dormant `0x00` keyholders are not subject to an arbitrary confiscation deadline while imposing negligible ongoing protocol overhead (a single static contract with an append-only `claimed` map).
+Leaving the contract open indefinitely ensures that slow or dormant `0x00` keyholders are not subject to an arbitrary confiscation deadline while imposing negligible ongoing protocol overhead (a single static contract with append-only maps).
 
 ## Backwards Compatibility
 
@@ -225,14 +252,17 @@ This EIP requires a coordinated hard fork after Izar. It does not modify Izar ([
 Implementations and test suites SHOULD cover:
 
 - Valid claim for a single `0x00` validator paying exact `balanceGwei * 10**9` wei to `recipient` and setting `claimed(validatorIndex) == true`.
-- Two validators sharing identical `withdrawal_credentials` and `balanceGwei` claimed independently using the same BLS signature to the same `recipient`, or with distinct signatures to different recipients.
+- Two validators sharing identical `withdrawal_credentials` and `balanceGwei` claimed independently to the same `recipient`, the second without a commitment or a valid signature.
+- Rejection of a claim to a different `recipient` after the first claim for the same `withdrawal_credentials`.
+- Rejection of a first claim without a commitment or with one younger than `COMMIT_DELAY`, and acceptance at exactly `COMMIT_DELAY`.
+- A repeated `commit` succeeding without changing `committedAt`.
 - Rejection of a duplicate claim for an already-claimed `validatorIndex`.
-- Rejection of non-zero `msg.value`, `balanceGwei == 0`, and non-canonical `Fp` coordinates (`>= p` or non-zero top 16 bytes).
+- Rejection of non-zero `msg.value`, `balanceGwei == 0`, and, on a first claim, non-canonical `Fp` coordinates (`>= p` or non-zero top 16 bytes).
 - Rejection of the G1 point at infinity (`uint256[4]` all zeros) as `pubkey`.
 - Verification of both compressed `y` sign flag branches (`y <= (p - 1) / 2` with `a_flag = 0`, and `y > (p - 1) / 2` with `a_flag = 1`).
 - Rejection of invalid Merkle proofs, mismatched `validatorIndex`, mismatched `balanceGwei`, mismatched `pubkey`, and internal-node-as-leaf attempts.
-- Rejection of invalid BLS signatures, signatures over a different `recipient`, signatures from a different `block.chainid`, and signatures targeting a different contract address.
-- Rejection when `address(this).balance < amountWei` (simulating early claims during the post-fork sweep window), verifying `claimed(validatorIndex)` remains `false` after revert.
+- Rejection of first claims with invalid BLS signatures, signatures over a different `recipient`, signatures from a different `block.chainid`, and signatures targeting a different contract address.
+- Rejection when `address(this).balance < amountWei`, verifying `claimed(validatorIndex)` remains `false` after revert.
 - Clean revert without marking claimed when `recipient` is a contract that reverts on receiving ETH, and protection against reentrancy when `recipient` re-enters `claim` for the same `validatorIndex`.
 - Boundary tree sizes: empty tree (`MERKLE_ROOT == bytes32(0)`, all claims revert) and single-leaf tree (empty `proof`).
 
@@ -244,19 +274,21 @@ A Solidity reference implementation of the recovery contract is provided in [Zer
 
 ### Quantum Front-Running
 
-Before a `0x00` validator's funds are claimed, its 48-byte BLS withdrawal public key is hidden behind `sha256` in `withdrawal_credentials` (unless disclosed off-chain). However, submitting a `claim` transaction reveals the uncompressed BLS public key in calldata. Once a cryptographically relevant quantum computer (CRQC) is capable of recovering a BLS12-381 private key within the mempool or block-production window, an adversary observing a pending `claim` transaction could derive the private key, sign a competing `claim` paying to their own `recipient`, and front-run the transaction.
+Before a `0x00` validator's funds are claimed, its 48-byte BLS withdrawal public key is hidden behind `sha256` in `withdrawal_credentials` (unless disclosed off-chain). However, submitting a `claim` transaction reveals the uncompressed BLS public key in calldata. Once a cryptographically relevant quantum computer (CRQC) is capable of recovering a BLS12-381 private key within the mempool or block-production window, an adversary observing a pending `claim` transaction could derive the private key and sign a competing `claim` paying to their own `recipient`.
 
-This EIP intentionally accepts this trade-off in favor of a minimal, single-transaction recovery contract without commit-reveal state. Claimants who wish to reduce exposure to public mempool observation SHOULD submit claims through private transaction relays or directly to trusted block builders, and owners of `0x00` validators are strongly encouraged to migrate before BLS becomes vulnerable.
+The commitment delay prevents such a claim from front-running the owner's. Its commitment can only be made once the public key is visible, so it cannot be used for `COMMIT_DELAY`, and the owner's first claim fixes the payout address if it is included before then. Claimants SHOULD wait until their commitment is finalized and the chain is finalizing before they submit the first claim.
+
+The delay does not protect an owner whose public key was already known when BLS12-381 became vulnerable, unless their commitment was made before and their first claim is included within `COMMIT_DELAY` after. Commitments cannot be withdrawn: until the first claim, an adversary with the private key can also use an owner's earlier commitment to another `recipient`. Owners of `0x00` validators are strongly encouraged to migrate before BLS becomes vulnerable.
 
 ### Replay, Double-Claim, and Reentrancy
 
-Each `validator_index` can be claimed at most once. The contract MUST verify `!claimed[validatorIndex]` before verification and MUST set `claimed[validatorIndex] = true` before invoking `recipient.call{value: amountWei}("")`. If the external call fails, the entire transaction reverts, leaving `claimed[validatorIndex]` as `false` so funds cannot be permanently lost due to a reverting recipient or insufficient balance during the initial post-fork sweep window.
+Each `validator_index` can be claimed at most once. The contract MUST verify `!claimed[validatorIndex]` before verification and MUST set `claimed[validatorIndex] = true` before invoking `recipient.call{value: amountWei}("")`. If the external call fails, the entire transaction reverts, leaving `claimed[validatorIndex]` as `false` and the payout address of a first claim unset. Once the payout address is fixed, the remaining claims for the same `0x00` withdrawal key depend on it accepting ETH.
 
-Binding `block.chainid`, `address(this)`, and `recipient` in the signed message prevents cross-chain replay, cross-contract replay, and classical recipient-substitution front-running. Because `validator_index` is not included in the signed message, once a signature for `recipient` is submitted on-chain, anyone MAY reuse that signature to trigger claims for other unclaimed validators sharing the same `0x00` withdrawal key, sending their balances to that same owner-signed `recipient`.
+Binding `block.chainid`, `address(this)`, and `recipient` in the signed message prevents cross-chain replay, cross-contract replay, and classical recipient-substitution front-running. Once the first claim for a `0x00` withdrawal key has fixed the payout address, anyone MAY trigger claims for other unclaimed validators sharing that key, sending their balances to that address.
 
 ### Elliptic Curve and Subgroup Checks
 
-Accepting the point at infinity `(0, 0)` as `pubkey` would trivially satisfy `e(pubkey, H_m) == 1` for `signature = (0, 0)`, so the contract MUST reject the zero point explicitly. All remaining curve and prime-order subgroup checks on `pubkey` (in `G1`) and `signature` (in `G2`), as well as canonical field element bounds `< p`, are enforced by `BLS12_PAIRING_CHECK` ([EIP-2537](./eip-2537.md)).
+Accepting the point at infinity `(0, 0)` as `pubkey` would trivially satisfy `e(pubkey, H_m) == 1` for `signature = (0, 0)`, so the contract MUST reject the zero point explicitly. On a first claim, all remaining curve and prime-order subgroup checks on `pubkey` (in `G1`) and `signature` (in `G2`), as well as canonical field element bounds `< p`, are enforced by `BLS12_PAIRING_CHECK` ([EIP-2537](./eip-2537.md)). Later claims skip these checks and can only pay the fixed payout address.
 
 ### Merkle Tree Integrity
 
@@ -264,7 +296,7 @@ Prefixing leaves with `0x00` (49 bytes) and internal nodes with `0x01` (65 bytes
 
 ### Post-Fork Sweep Window and Unsolicited ETH
 
-For several hours following fork activation, the [EIP-4895](./eip-4895.md) withdrawal sweep progressively transfers the frozen `0x00` balances into `RECOVERY_CONTRACT_ADDRESS`. During this window, a claim whose `amountWei` exceeds the contract's current balance reverts cleanly without modifying state. Once the sweep completes, the contract's balance is guaranteed to be at least the sum of all unclaimed leaves. Any unsolicited ETH sent directly to `RECOVERY_CONTRACT_ADDRESS` (or any `0x01` validator pointed at it) increases the surplus without affecting legitimate claims.
+For several hours following fork activation, the [EIP-4895](./eip-4895.md) withdrawal sweep progressively transfers the frozen `0x00` balances into `RECOVERY_CONTRACT_ADDRESS`. Once the sweep completes, the contract's balance is guaranteed to be at least the sum of all unclaimed leaves. Any unsolicited ETH sent directly to `RECOVERY_CONTRACT_ADDRESS` (or any `0x01` validator pointed at it) increases the surplus without affecting legitimate claims.
 
 ## Copyright
 
